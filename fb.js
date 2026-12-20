@@ -34,6 +34,9 @@
   .fbv .st .nm small{color:var(--mute,#6d6962)}
   .fbv .link{width:100%;font-size:13px;height:38px;margin-top:6px}
   .fbv .empty{color:var(--mute,#6d6962);padding:8px 0}
+  .fbv .usage{padding:4px 0 14px;display:flex;flex-direction:column;gap:6px;font-size:14px}.fbv .usage small{color:var(--mute,#6d6962);line-height:1.5}
+  .fbv .usage.warn small{color:#c0392b;font-weight:600}.fbv .ubar{height:10px;border-radius:6px;background:rgba(0,0,0,.08);overflow:hidden}.fbv .ubar i{display:block;height:100%;border-radius:6px}
+  .fbv .use{margin-left:4px}
   .fbv .top2{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
   .fbmsg{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:var(--desk,#e7e3dc);padding:20px;font:16px/1.6 "IBM Plex Sans KR",system-ui,sans-serif;text-align:center;color:var(--ink,#1d1c1a)}
   .vgrp{display:flex;align-items:center;gap:2px;background:var(--chip,#efebe4);border-radius:10px;padding:2px}
@@ -46,6 +49,7 @@
   .vgrp .dot2{width:8px;height:8px;border-radius:50%;background:#b8b3aa;display:inline-block}
   .vgrp .dot2.ok{background:#4ade80}.vgrp .dot2.wait{background:#facc15}.vgrp .dot2.bad{background:#ef4444}
   .vgrp .hang{width:36px;padding:0;justify-content:center;font-size:18px}
+  .vgrp [hidden]{display:none!important}
   @media(max-width:1320px){.vgrp .vs{display:none}#stxt{display:none}.peers .chip .r{display:none}.backbtn .lt{display:none}.top>.brand{display:none}.top .peers{display:none}}`;
   const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
   function el(tag, props, ...kids) {
@@ -83,7 +87,6 @@
 
   firebase.initializeApp(CFG);
   const auth = firebase.auth(), rdb = firebase.database();
-  const storage = firebase.storage ? (() => { try { return firebase.storage(); } catch (e) { return null; } })() : null;
 
   function firstUser() { return new Promise(res => { const off = auth.onAuthStateChanged(u => { off(); res(u); }); }); }
 
@@ -136,8 +139,51 @@
       rows.sort((a, b) => a.name.localeCompare(b.name, 'ko'));
       list.textContent = '';
       if (!rows.length) { list.append(el('div', { class: 'empty' }, '아직 학생이 없어요. 위에서 학생을 추가해 주세요.')); return; }
-      for (const r of rows) list.append(studentRow(r, user));
+      const total = el('div', { class: 'usage' }, '저장 공간 계산 중…'); list.append(total);
+      const sizes = [];
+      for (const r of rows) { const row = studentRow(r, user); list.append(row); sizes.push(classUsage(r.k).then(b => { const sm = row.querySelector('.use'); if (sm) sm.textContent = '· 약 ' + mb(b); return b; }, () => 0)); }
+      Promise.all(sizes).then(a => { const b = a.reduce((x, y) => x + y, 0), pc = Math.min(100, b / (1024 * 1048576) * 100);
+        total.textContent = ''; total.append(el('div', { class: 'ut' }, el('b', null, '저장 공간'), ' 약 ' + mb(b) + ' / 1GB (' + pc.toFixed(pc < 10 ? 1 : 0) + '%)'),
+          el('div', { class: 'ubar' }, el('i', { style: 'width:' + Math.max(1, pc) + '%;background:' + (pc >= 80 ? '#d9534f' : pc >= 60 ? '#e0a030' : '#3a9a5b') })),
+          el('small', null, pc >= 80 ? '거의 찼어요! 가득 차면 이번 달 동안 모든 수업이 멈춰요. 학생들이 기록을 PDF로 저장한 뒤 끝난 학생을 삭제해 주세요.' : '대략적인 값이에요. 정확한 값은 Firebase 콘솔 → Realtime Database → Usage에서 볼 수 있어요.'));
+        if (pc >= 80) total.classList.add('warn');
+        const cb = el('button', { class: 'b', type: 'button', style: 'align-self:flex-start;margin-top:4px' }, '안 쓰는 파일 정리');
+        const cm = el('small', null, '수업 기록에서 지웠거나 올리다 실패한 PDF·사진을 지워요. 남아 있는 수업 기록과 지금 칠판에서 쓰는 파일은 지우지 않아요.');
+        cb.onclick = async () => { cb.disabled = true; cb.textContent = '정리하는 중…';
+          try { let n = 0, b = 0; for (const r of rows) { const o = await cleanClass(r.k, t => { cb.textContent = r.name + ' 정리 중… ' + t; }); n += o.n; b += o.b; }
+            cm.textContent = n ? n + '개 파일, 약 ' + mb(b) + '를 정리했어요. Firebase 사용량 화면에는 몇 시간 늦게 반영될 수 있어요.' : '지울 파일이 없어요. 남은 용량은 지금 쓰고 있는 PDF와 수업 기록이에요.';
+          } catch (e) { cm.textContent = '정리하지 못했어요: ' + errKo(e); }
+          cb.disabled = false; cb.textContent = '안 쓰는 파일 정리'; };
+        total.append(cb, cm); });
     }, e => { list.textContent = ''; list.append(el('div', { class: 'err' }, errKo(e))); });
+  }
+  const mb = b => b >= 1048576 * 100 ? Math.round(b / 1048576) + 'MB' : (b / 1048576).toFixed(1) + 'MB';
+  /* delete files of a class that nothing points to any more (deleted lessons, failed uploads) */
+  async function cleanClass(k, prog) {
+    const user = auth.currentUser; if (!user) throw new Error('login');
+    const tok = await user.getIdToken(), url = String(CFG.databaseURL || '').replace(/\/$/, '');
+    const res = await fetch(url + '/classes/' + k + '/files.json?shallow=true&auth=' + encodeURIComponent(tok));
+    if (!res.ok) throw new Error('list ' + res.status);
+    const keys = Object.keys((await res.json()) || {}); if (!keys.length) return { n: 0, b: 0 };
+    /* everything still referenced: all saved lessons (pages, PDFs, pictures) and this device's copy of the current board */
+    const used = new Set(), scan = t => { const re = /fbfile:([a-z0-9]{8,40})/g; let m; while ((m = re.exec(t))) used.add(m[1]); };
+    const dbs = await rdb.ref('classes/' + k + '/db').once('value');
+    dbs.forEach(c => { if (c.key !== 'zfiles') scan(JSON.stringify(c.val())); });
+    try { scan(localStorage.getItem('tb.' + k) || ''); } catch (e) { }
+    let n = 0, b = 0, i = 0;
+    for (const f of keys) { i++; prog && prog(i + '/' + keys.length); if (used.has(f)) continue;
+      const m = (await rdb.ref('classes/' + k + '/files/' + f + '/m').once('value')).val();
+      if (m && +m.t && Date.now() - m.t < (window.__cleanAge ?? 6 * 3600e3)) continue; /* just uploaded: maybe not saved in a lesson yet */
+      await rdb.ref('classes/' + k + '/files/' + f).remove(); rdb.ref('classes/' + k + '/db/zfiles/' + f).remove().catch(() => { });
+      n++; b += m ? (+m.size || 0) * 1.37 : 0; }
+    return { n, b };
+  }
+  async function classUsage(k) {
+    const [f, l] = await Promise.all([rdb.ref('classes/' + k + '/db/zfiles').once('value'), rdb.ref('classes/' + k + '/db/lessons').once('value')]);
+    let b = 0;
+    f.forEach(c => { try { b += (+JSON.parse(c.val().j).size || 0) * 1.37; } catch (e) { } });
+    l.forEach(c => { try { const d = JSON.parse(c.val().j); b += +d.bytes > 0 ? +d.bytes * 1.15 : (+d.strokes || 0) * 450; } catch (e) { } });
+    return b;
   }
   function studentRow(r, user) {
     const link = BASE + '#k=' + r.k;
@@ -162,7 +208,7 @@
     const errB = el('div', { class: 'err' });
     function alertRow(e) { errB.textContent = errKo(e); }
     return el('div', { class: 'st' },
-      el('div', { class: 'nm' }, nameB, el('small', null, nowTxt(r.t) + ' 추가'), linkIn, errB),
+      el('div', { class: 'nm' }, nameB, el('small', null, nowTxt(r.t) + ' 추가', el('span', { class: 'use' }, '')), linkIn, errB),
       el('div', { class: 'row2' }, el('button', { class: 'b p', type: 'button', onclick: () => { location.href = link; location.reload(); } }, '수업 열기'), copy, ren, del));
   }
 
@@ -193,6 +239,19 @@
       const brand = document.querySelector('.brand'); if (brand) brand.after(b);
     }
     setupVoice(roomP, role);
+    /* one window per device: a newer window of this class takes over, older ones go quiet (no duplicate name chips, no double voice) */
+    try {
+      const bc = new BroadcastChannel('classboard-' + KEY), me = Math.random().toString(36).slice(2);
+      bc.postMessage({ t: 'new', id: me, role });
+      bc.onmessage = ev => {
+        const m = ev.data || {}; if (m.t !== 'new' || m.id === me || m.role !== role) return;
+        try { rdb.goOffline(); } catch (e) { }
+        const ov = el('div', { style: 'position:fixed;inset:0;z-index:9999;background:rgba(20,20,22,.72);display:grid;place-items:center' });
+        const box = el('div', { style: 'background:#fff;color:#222;border-radius:16px;padding:28px 30px;max-width:340px;text-align:center;font:600 16px/1.5 system-ui,sans-serif' }, '이 수업이 다른 창에서 열렸어요.', el('br'), el('span', { style: 'font-weight:400;font-size:14px;color:#666' }, '이 창은 멈췄어요. 이 창에서 계속하려면 아래를 누르세요.'));
+        const btn = el('button', { type: 'button', style: 'margin-top:16px;padding:10px 18px;border-radius:10px;border:0;background:#d94b3f;color:#fff;font:600 15px system-ui' }, '여기서 계속하기');
+        btn.onclick = () => location.reload(); box.append(el('br'), btn); ov.append(box); document.body.append(ov); bc.close();
+      };
+    } catch (e) { }
   }
 
   /* ---------- room: presence + live events over Realtime Database ---------- */
@@ -302,16 +361,59 @@
     return { doc, collection: p => coll(p) };
   }
 
-  /* ---------- assets: PDFs and photos in Firebase Storage ---------- */
+  /* ---------- assets: PDFs and photos stored in the Realtime Database itself (free plan, no Storage needed) ---------- */
+  const FILE_LIMIT = 50 * 1024 * 1024, CH = 512 * 1024;
+  window.FILE_LIMIT = FILE_LIMIT;
+  window.FB_VER = 7;
+  const fileCache = new Map(), urlCache = new Map();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  function toB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+  function fromB64(t) { const s = atob(t || ''), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+  /* files never change, so each device keeps a copy (IndexedDB) and downloads it only once: saves the free monthly download quota */
+  let idbP = null;
+  function idb() { if (!idbP) idbP = new Promise((res) => { try { const r = indexedDB.open('classboard-files', 1); r.onupgradeneeded = () => r.result.createObjectStore('f'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); } catch (e) { res(null); } }); return idbP; }
+  async function idbGet(k) { try { const d = await idb(); if (!d) return null; return await new Promise(res => { const q = d.transaction('f').objectStore('f').get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); } catch (e) { return null; } }
+  async function idbPut(k, v) { try { const d = await idb(); if (d) d.transaction('f', 'readwrite').objectStore('f').put(v, k); } catch (e) { } }
+  window.__fbFetchFile = url => {
+    const fid = String(url).slice(7);
+    if (!/^[a-z0-9]{8,40}$/.test(fid) || !KEY) return Promise.reject(new Error('bad file'));
+    if (!fileCache.has(fid)) {
+      const p = (async () => {
+        const hit = await idbGet(fid); if (hit && hit.buf) return hit;
+        const fr = rdb.ref('classes/' + KEY + '/files/' + fid);
+        let m = null;
+        for (let t = 0; t < 30 && !m; t++) { m = (await fr.child('m').once('value')).val(); if (!m) await sleep(700); }
+        if (!m || !(m.n > 0)) throw new Error('missing file');
+        const parts = await Promise.all(Array.from({ length: Math.min(200, m.n) }, (_, i) => (async () => { for (let t = 0; ; t++) { try { const v = (await fr.child('c/' + i).once('value')).val(); if (v == null) throw new Error('chunk'); return fromB64(v); } catch (e) { if (t >= 3) throw e; await sleep(800 * (t + 1)); } } })()));
+        const all = new Uint8Array(parts.reduce((a, b) => a + b.length, 0)); let o = 0; for (const x of parts) { all.set(x, o); o += x.length; }
+        const out = { buf: all.buffer, type: String(m.type || '') }; idbPut(fid, out); return out;
+      })();
+      p.catch(() => fileCache.delete(fid));
+      fileCache.set(fid, p);
+    }
+    return fileCache.get(fid);
+  };
+  window.__fbFileURL = url => {
+    if (!urlCache.has(url)) { const p = window.__fbFetchFile(url).then(r => URL.createObjectURL(new Blob([r.buf], { type: r.type }))); p.catch(() => urlCache.delete(url)); urlCache.set(url, p); }
+    return urlCache.get(url);
+  };
+  window.__fbHasFile = async key => { try { if (!KEY || !/^[a-z0-9]{16,36}$/.test(key)) return null; const m = (await rdb.ref('classes/' + KEY + '/files/' + key + '/m').once('value')).val(); return m && m.n > 0 ? 'fbfile:' + key : null; } catch (e) { return null; } };
   function makeAssets(k) {
-    if (!storage) return null;
+    const fref = rdb.ref('classes/' + k + '/files');
     return {
-      async upload(blob) {
-        const ext = blob.type === 'application/pdf' ? 'pdf' : blob.type === 'image/png' ? 'png' : 'jpg';
-        const ref = storage.ref('classes/' + k + '/files/' + Date.now().toString(36) + randKey(8) + '.' + ext);
-        const snapU = await ref.put(blob, { contentType: blob.type || 'application/octet-stream', cacheControl: 'public,max-age=31536000' });
-        const url = await snapU.ref.getDownloadURL();
-        return { url, sizeBytes: blob.size, contentType: blob.type };
+      async upload(blob, opt) {
+        if (blob.size > FILE_LIMIT) throw new Error('too big');
+        const key = opt && typeof opt.key === 'string' && /^[a-z0-9]{16,36}$/.test(opt.key) ? opt.key : '';
+        if (key) { try { const ex = (await fref.child(key + '/m').once('value')).val(); if (ex && ex.n > 0) return { url: 'fbfile:' + key, sizeBytes: +ex.size || 0, contentType: ex.type || '', reused: true }; } catch (e) { } }
+        const fid = key || Date.now().toString(36) + randKey(10), u8 = new Uint8Array(await blob.arrayBuffer()), n = Math.max(1, Math.ceil(u8.length / CH));
+        const put = async i => { for (let t = 0; ; t++) { try { return await fref.child(fid + '/c/' + i).set(toB64(u8.subarray(i * CH, (i + 1) * CH))); } catch (e) { if (t >= 3) throw e; await sleep(800 * (t + 1)); } } };
+        let nx = 0, done = 0; const prog = () => { if (n > 2 && window.__toast) window.__toast('PDF·사진 올리는 중… ' + Math.round(100 * done / n) + '%', 60000); }; prog();
+        await Promise.all(Array.from({ length: Math.min(4, n) }, async () => { while (nx < n) { await put(nx++); done++; prog(); } }));
+        await fref.child(fid + '/m').set({ type: blob.type || '', size: blob.size, n, t: Date.now() });
+        rdb.ref('classes/' + k + '/db/zfiles/' + fid).set({ j: JSON.stringify({ size: blob.size, t: Date.now() }), o: Date.now() }).catch(() => { });
+        fileCache.set(fid, Promise.resolve({ buf: u8.buffer, type: blob.type || '' }));
+        idbPut(fid, { buf: u8.buffer, type: blob.type || '' });
+        return { url: 'fbfile:' + fid, sizeBytes: blob.size, contentType: blob.type };
       },
       list: async () => ({ assets: [], usage: {} }),
       delete: async () => { }
@@ -399,7 +501,13 @@
       }
       muted = !muted; for (const t of stream.getAudioTracks()) t.enabled = !muted; room.presence({ muted }); render();
     };
-    hang.onclick = () => { on = false; muted = false; closePc(); if (stream) for (const t of stream.getTracks()) t.stop(); stream = null; room.presence({ voice: null, muted: null }); render(); };
+    const hangUp = () => { on = false; muted = false; closePc(); if (stream) for (const t of stream.getTracks()) t.stop(); stream = null; room.presence({ voice: null, muted: null }); render(); };
+    hang.onclick = hangUp;
+    /* leaving the lesson window (other app, other tab, screen locked, closing, back to the list) turns the mic off */
+    let awayT = 0;
+    document.addEventListener('visibilitychange', () => { clearTimeout(awayT); if (document.visibilityState === 'hidden' && on) awayT = setTimeout(() => { if (document.visibilityState === 'hidden' && on) { hangUp(); window.__micOffAway = true; } }, 1500);
+      else if (document.visibilityState === 'visible' && window.__micOffAway) { window.__micOffAway = false; toasted = false; toastOnce('창을 벗어나서 마이크를 껐어요. 다시 말하려면 마이크를 눌러 주세요.'); } });
+    addEventListener('pagehide', () => { if (on) hangUp(); });
     setInterval(render, 2000);
     render();
   }
